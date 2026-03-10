@@ -1,8 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import posthog from 'posthog-js';
-import { fetchAssistantConversation, startAssistantStream } from '@hermes/api';
-import useUsage from '../../hooks/useUsage';
+import { fetchAssistantConversation, saveAssistantConversation, startAssistantStream } from '@hermes/api';
 import SourcesPill from './SourcesPill';
 import styles from './FocusChatWindow.module.css';
 
@@ -53,7 +50,7 @@ async function readAssistantStream(response, { onText, onHighlight, onSource, on
   }
 }
 
-export default function FocusChatWindow({ projectId, getPages, activeTab, onHighlights, session, isOffline }) {
+export default function FocusChatWindow({ projectId, getPages, activeTab, onHighlights, session, isOffline: _isOffline }) {
   const [expanded, setExpanded] = useState(false);
   const [messages, setMessages] = useState([]);
   const [input, setInput] = useState('');
@@ -63,7 +60,9 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
   const messagesEndRef = useRef(null);
   const inputRef = useRef(null);
   const abortRef = useRef(null);
-  const { usage, refresh: refreshUsage } = useUsage(session);
+  const messagesRef = useRef([]);
+
+  useEffect(() => { messagesRef.current = messages; }, [messages]);
 
   // Load conversation history on mount / project change
   useEffect(() => {
@@ -102,7 +101,10 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
 
   const handleSend = useCallback(async () => {
     const text = input.trim();
-    if (!text || streaming || !session || !projectId) return;
+    if (!text || streaming || !session || !projectId) {
+      console.warn('[Hermes Chat] Send blocked:', { hasText: !!text, streaming, hasSession: !!session, projectId });
+      return;
+    }
 
     const accessToken = session.access_token;
     setInput('');
@@ -111,11 +113,6 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
     // Optimistic user message
     const userMsg = { role: 'user', content: text, timestamp: new Date().toISOString() };
     setMessages((prev) => [...prev, userMsg]);
-
-    posthog.capture('chat_message_sent', {
-      message_length: text.length,
-      conversation_length: messages.length,
-    });
 
     // Start streaming placeholder for assistant
     const assistantMsg = { role: 'assistant', content: '', timestamp: new Date().toISOString() };
@@ -126,7 +123,7 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
       const controller = new AbortController();
       abortRef.current = controller;
 
-      const response = await startAssistantStream(projectId, text, getPages() || {}, activeTab || 'coral', accessToken, controller.signal);
+      const response = await startAssistantStream(projectId, text, getPages() || {}, activeTab || 'coral', accessToken, controller.signal, messagesRef.current);
 
       const collectedHighlights = [];
       const collectedSources = [];
@@ -179,7 +176,6 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
           if (collectedHighlights.length > 0) {
             onHighlights?.(collectedHighlights);
           }
-          // Attach sources to the assistant message
           if (collectedSources.length > 0) {
             setMessages((prev) => {
               const updated = [...prev];
@@ -191,7 +187,10 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
             });
           }
           setToolStatus(null);
-          refreshUsage(true);
+          // Persist conversation locally
+          setTimeout(() => {
+            saveAssistantConversation(projectId, messagesRef.current).catch(() => {});
+          }, 100);
         },
         onError() {
           if (rafId !== null) cancelAnimationFrame(rafId);
@@ -203,43 +202,31 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
       // Ignore abort errors (user navigated away or sent another message)
       if (err?.name === 'AbortError') return;
 
-      if (err?.status === 429) {
-        // Rate limited — show inline upgrade message
-        const limitMsg = err.plan === 'pro'
-          ? `You've reached your monthly limit of ${err.limit} messages. Your limit resets soon — thank you for supporting Hermes.`
-          : err.code === 'FREE_EXPIRED'
-            ? `Your 7-day free trial has ended.\n\nBecome a Patron ($15/mo) to continue using Hermes. [Learn more](/upgrade)`
-            : err.isTrial
-              ? `You've used all ${err.limit} trial messages for this month.\n\nBecome a Patron ($15/mo) to get 300 messages per month. [Learn more](/upgrade)`
-              : `You've used all ${err.limit} free messages for today. Your free trial includes 10 messages/day for 7 days.\n\nBecome a Patron ($15/mo) to get 300 messages per month and support Hermes development. [Learn more](/upgrade)`;
-
-        setMessages((prev) => {
-          const updated = [...prev];
-          const last = updated[updated.length - 1];
-          if (last.role === 'assistant' && !last.content) {
-            updated[updated.length - 1] = {
-              ...last,
-              content: limitMsg,
-            };
-          }
-          return updated;
-        });
-        refreshUsage(true);
-      } else {
-        // Remove the empty assistant message on error
-        setMessages((prev) => {
-          const last = prev[prev.length - 1];
-          if (last.role === 'assistant' && !last.content) {
-            return prev.slice(0, -1);
-          }
-          return prev;
-        });
+      // Show a helpful error message instead of silently failing
+      let errorContent = 'Something went wrong. Try again.';
+      if (err?.message === 'Failed to fetch' || err?.name === 'TypeError') {
+        errorContent = "Can't reach the server. Is `npm run server:dev` running?";
+      } else if (err?.status === 500) {
+        errorContent = 'Server error. Check that ANTHROPIC_API_KEY is set in server/.env';
+      } else if (err?.status === 401 || err?.status === 403) {
+        errorContent = 'Authentication error. Try refreshing the page.';
+      } else if (err?.code === 'LIMIT_REACHED') {
+        errorContent = err.serverMessage || 'Message limit reached.';
       }
+
+      setMessages((prev) => {
+        const updated = [...prev];
+        const last = updated[updated.length - 1];
+        if (last?.role === 'assistant') {
+          updated[updated.length - 1] = { ...last, content: errorContent, isError: true };
+        }
+        return updated;
+      });
     } finally {
       setStreaming(false);
       setToolStatus(null);
     }
-  }, [input, streaming, session, projectId, getPages, activeTab, onHighlights, refreshUsage]);
+  }, [input, streaming, session, projectId, getPages, activeTab, onHighlights]);
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -283,8 +270,6 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
     );
   }
 
-  const isLoggedIn = !!session;
-
   return (
     <div className={styles.card}>
       <div className={styles.header}>
@@ -302,13 +287,7 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
       </div>
 
       <div className={styles.messages}>
-        {!isLoggedIn ? (
-          <div className={styles.loginPrompt}>
-            <p className={styles.loginText}>
-              <Link to="/signup" className={styles.loginLink}>Sign up</Link> to chat with Hermes.
-            </p>
-          </div>
-        ) : !loaded ? (
+        {!loaded ? (
           <div className={styles.loadingSkeleton}>
             <div className={styles.skeletonLine} style={{ width: '70%' }} />
             <div className={styles.skeletonLine} style={{ width: '50%' }} />
@@ -321,13 +300,30 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
           messages.map((msg, i) => (
             <div key={i}>
               <div className={msg.role === 'user' ? styles.msgUser : styles.msgAssistant}>
-                <div className={styles.msgText}>
-                  {msg.role === 'assistant' ? (
+                <div className={`${styles.msgText} ${msg.isError ? styles.msgError : ''}`}>
+                  {msg.isError ? (
+                    <span>{msg.content}</span>
+                  ) : msg.role === 'assistant' ? (
                     <Suspense fallback={<span>{msg.content}</span>}>
                       <MarkdownText value={msg.content} />
                     </Suspense>
                   ) : msg.content}
                 </div>
+                {msg.isError && (
+                  <button
+                    className={styles.retryBtn}
+                    onClick={() => {
+                      // Remove the error message and re-send the last user message
+                      const lastUserMsg = messages.slice(0, i).reverse().find((m) => m.role === 'user');
+                      if (lastUserMsg) {
+                        setMessages((prev) => prev.filter((_, idx) => idx !== i));
+                        setInput(lastUserMsg.content);
+                      }
+                    }}
+                  >
+                    Retry
+                  </button>
+                )}
               </div>
               {msg.role === 'assistant' && msg.sources?.length > 0 && (
                 <SourcesPill sources={msg.sources} />
@@ -343,30 +339,18 @@ export default function FocusChatWindow({ projectId, getPages, activeTab, onHigh
         <div ref={messagesEndRef} />
       </div>
 
-      {isLoggedIn && (
-        <div className={styles.inputArea}>
-          {isOffline && (
-            <div className={styles.usageCounter}>
-              Offline — past messages visible
-            </div>
-          )}
-          {!isOffline && usage && (
-            <div className={styles.usageCounter}>
-              {usage.remaining} messages remaining
-            </div>
-          )}
-          <input
-            ref={inputRef}
-            className={styles.inputField}
-            type="text"
-            placeholder={isOffline ? 'Offline — connect to send messages' : streaming ? 'Hermes is thinking...' : 'Type a message...'}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            disabled={streaming || isOffline}
-          />
-        </div>
-      )}
+      <div className={styles.inputArea}>
+        <input
+          ref={inputRef}
+          className={styles.inputField}
+          type="text"
+          placeholder={streaming ? 'Hermes is thinking...' : 'Type a message...'}
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          onKeyDown={handleKeyDown}
+          disabled={streaming}
+        />
+      </div>
     </div>
   );
 }

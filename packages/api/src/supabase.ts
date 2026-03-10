@@ -1,7 +1,8 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-
-type CreateClientOptions = Parameters<typeof createClient>[2];
-export type SupportedStorage = NonNullable<NonNullable<CreateClientOptions>['auth']>['storage'];
+export type SupportedStorage = {
+  getItem: (key: string) => string | null | Promise<string | null>;
+  setItem: (key: string, value: string) => void | Promise<void>;
+  removeItem: (key: string) => void | Promise<void>;
+};
 
 interface PlatformConfig {
   supabaseUrl: string;
@@ -10,28 +11,65 @@ interface PlatformConfig {
   detectSessionInUrl: boolean;
 }
 
-let client: SupabaseClient | null = null;
+let client: any = null;
 
-export function initSupabase(config: PlatformConfig): SupabaseClient {
-  if (client) {
-    throw new Error('Supabase already initialized. Call initSupabase() only once.');
+export function initSupabase(config: PlatformConfig): any {
+  if (client) return client;
+
+  try {
+    // Dynamic import so @supabase/supabase-js is optional
+    const { createClient } = require('@supabase/supabase-js');
+    client = createClient(config.supabaseUrl, config.supabaseAnonKey, {
+      auth: {
+        storage: config.authStorage,
+        autoRefreshToken: true,
+        persistSession: true,
+        detectSessionInUrl: config.detectSessionInUrl,
+      },
+    });
+  } catch {
+    // Supabase not available — create a no-op stub
+    client = createStub();
   }
-
-  client = createClient(config.supabaseUrl, config.supabaseAnonKey, {
-    auth: {
-      storage: config.authStorage,
-      autoRefreshToken: true,
-      persistSession: true,
-      detectSessionInUrl: config.detectSessionInUrl,
-    },
-  });
 
   return client;
 }
 
-export function getSupabase(): SupabaseClient {
+function createStub() {
+  const noop = () => Promise.resolve({ data: null, error: null });
+  const query = () => ({
+    select: () => query(),
+    eq: () => query(),
+    in: () => query(),
+    order: () => query(),
+    limit: () => query(),
+    single: noop,
+    maybeSingle: noop,
+    insert: () => query(),
+    update: () => query(),
+    upsert: () => query(),
+    delete: () => query(),
+    then: (fn: any) => noop().then(fn),
+  });
+  return {
+    from: () => query(),
+    rpc: noop,
+    auth: {
+      getSession: () => Promise.resolve({ data: { session: null } }),
+      getUser: () => Promise.resolve({ data: { user: { id: 'local-user' } } }),
+      onAuthStateChange: () => ({ data: { subscription: { unsubscribe: () => {} } } }),
+      signInWithPassword: noop,
+      signInWithOAuth: noop,
+      signOut: noop,
+      updateUser: noop,
+      setSession: noop,
+    },
+  };
+}
+
+export function getSupabase(): any {
   if (!client) {
-    throw new Error('Supabase not initialized. Call initSupabase() first.');
+    client = createStub();
   }
   return client;
 }

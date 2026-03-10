@@ -3,6 +3,7 @@ import type { StorageAdapter } from './storage';
 interface PlatformSettings {
   serverBaseUrl: string;
   storage: StorageAdapter;
+  anthropicKey?: string;
 }
 
 let settings: PlatformSettings | null = null;

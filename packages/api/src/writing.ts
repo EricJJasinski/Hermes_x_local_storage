@@ -142,11 +142,15 @@ function normalizeBaseUrl(url: string): string {
 }
 
 function authHeaders(accessToken?: string): HeadersInit {
-  if (!accessToken) return { 'Content-Type': 'application/json' };
-  return {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${accessToken}`,
-  };
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`;
+  try {
+    const key = getPlatform().anthropicKey;
+    if (key) headers['X-Anthropic-Key'] = key;
+  } catch {
+    // Platform not initialized yet
+  }
+  return headers;
 }
 
 export function toWritingProject(row: WritingProjectRow): WritingProject {
@@ -462,12 +466,13 @@ export async function startAssistantStream(
   activeTab: string,
   accessToken: string,
   signal?: AbortSignal,
+  conversationHistory?: AssistantMessage[],
 ): Promise<Response> {
   const baseUrl = normalizeBaseUrl(getPlatform().serverBaseUrl);
   const res = await fetch(`${baseUrl}/api/assistant/chat`, {
     method: 'POST',
     headers: authHeaders(accessToken),
-    body: JSON.stringify({ projectId, message, pages, activeTab }),
+    body: JSON.stringify({ projectId, message, pages, activeTab, conversationHistory: conversationHistory || [] }),
     signal,
   });
 

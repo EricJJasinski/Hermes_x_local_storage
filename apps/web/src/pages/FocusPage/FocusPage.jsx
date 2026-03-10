@@ -1,14 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import * as Sentry from '@sentry/react';
-import posthog from 'posthog-js';
-import { useParams, useSearchParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import { useEditor, EditorContent } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import Placeholder from '@tiptap/extension-placeholder';
 import Link from '@tiptap/extension-link';
 import { Markdown } from '@tiptap/markdown';
 import { Slice } from '@tiptap/pm/model';
-import { fetchWritingProject, saveProjectPages, saveProjectHighlights, updateWritingProject, updatePublishSettings, generateSlug, fetchCurrentUsage } from '@hermes/api';
+import { fetchWritingProject, saveProjectPages, saveProjectHighlights, updateWritingProject } from '@hermes/api';
 import { IS_MOBILE } from '../../lib/platform';
 import useAuth from '../../hooks/useAuth';
 import useFocusMode from './useFocusMode';
@@ -19,10 +17,11 @@ import FocusChatWindow from './FocusChatWindow';
 import HighlightPopover from './HighlightPopover';
 import PageTabs, { EMPTY_PAGES, TAB_KEYS } from './PageTabs';
 import ProjectSwitcher from './ProjectSwitcher';
-import ShareButton from './ShareButton';
-import UserMenu from './UserMenu';
-import SignupToast from '../../components/SignupToast/SignupToast';
+import InfoModal from './InfoModal';
+import Sidebar from './Sidebar';
 import styles from './FocusPage.module.css';
+
+const SIDEBAR_STORAGE_KEY = 'hermes-sidebar-open';
 
 function looksLikeMarkdown(text) {
   return /(?:^|\n)(#{1,6}\s|[-*+]\s|\d+\.\s|>\s|```|---|\*\*|__|\[.+\]\()/.test(text);
@@ -36,20 +35,28 @@ function getWordCount(text) {
 
 export default function FocusPage() {
   const { projectId } = useParams();
-  const [searchParams, setSearchParams] = useSearchParams();
   const { session } = useAuth();
   const [projectTitle, setProjectTitle] = useState('');
   const [projectSubtitle, setProjectSubtitle] = useState('');
-  const [publishState, setPublishState] = useState({
-    published: false,
-    shortId: null,
-    slug: null,
-    authorName: '',
-    publishedTabs: [],
-    publishedAt: null,
-  });
   const [settingsVisible, setSettingsVisible] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_STORAGE_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [infoModalOpen, setInfoModalOpen] = useState(false);
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
+
+  // Persist sidebar state
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarOpen));
+    } catch {
+      /* ignore */
+    }
+  }, [sidebarOpen]);
 
   // Track online/offline status
   useEffect(() => {
@@ -66,7 +73,6 @@ export default function FocusPage() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const shortcutsRef = useRef(null);
   const [actionsOpen, setActionsOpen] = useState(false);
-  const [shareOpen, setShareOpen] = useState(false);
   const [postCopied, setPostCopied] = useState(false);
   const actionsRef = useRef(null);
   const [wordCount, setWordCount] = useState(0);
@@ -92,8 +98,6 @@ export default function FocusPage() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
-
-  const isLoggedIn = !!session;
 
   // Title and publish state are now loaded from the single fetch in the content-loading effect below.
 
@@ -177,8 +181,8 @@ export default function FocusPage() {
         }
       }, 500);
 
-      // Debounced Supabase save (2s, authenticated only)
-      if (isLoggedIn && projectId) {
+      // Debounced adapter save (2s) — works for localStorage, filesystem, or Supabase
+      if (projectId) {
         if (supabaseSaveTimerRef.current) clearTimeout(supabaseSaveTimerRef.current);
         supabaseSaveTimerRef.current = setTimeout(() => {
           saveProjectPages(projectId, pagesRef.current).catch(() => {});
@@ -217,8 +221,8 @@ export default function FocusPage() {
     async function loadContent() {
       let loadedPages = null;
 
-      // Try Supabase first if logged in
-      if (isLoggedIn && projectId) {
+      // Try adapter/Supabase first if we have a projectId
+      if (projectId) {
         try {
           const project = await fetchWritingProject(projectId);
           if (cancelled) return;
@@ -227,14 +231,6 @@ export default function FocusPage() {
           if (project) {
             if (project.title) setProjectTitle(project.title);
             setProjectSubtitle(project.subtitle || '');
-            setPublishState({
-              published: project.published,
-              shortId: project.shortId,
-              slug: project.slug,
-              authorName: project.authorName,
-              publishedTabs: project.publishedTabs,
-              publishedAt: project.publishedAt,
-            });
           }
 
           // Use pages if they have content, else migrate from content field
@@ -286,15 +282,15 @@ export default function FocusPage() {
         }
       }
 
-      // No localStorage found — seed with Welcome content for unauthenticated users
-      if (!loadedPages && !isLoggedIn) {
+      // No data found — seed with Welcome content when no project is open
+      if (!loadedPages && !projectId) {
         const { WELCOME_PAGES, WELCOME_HIGHLIGHTS } = await import('@hermes/api');
         loadedPages = { ...EMPTY_PAGES, ...WELCOME_PAGES };
         if (WELCOME_HIGHLIGHTS) replaceHighlights(WELCOME_HIGHLIGHTS);
       }
 
-      // Set title for unauth Welcome experience
-      if (!isLoggedIn && !projectId) {
+      // Set title for Welcome experience
+      if (!projectId) {
         setProjectTitle('Welcome to Hermes');
       }
 
@@ -311,7 +307,7 @@ export default function FocusPage() {
     loadContent();
 
     return () => { cancelled = true; };
-  }, [editor, projectId, isLoggedIn, storageKey, initialLoaded, activeTab, replaceHighlights]);
+  }, [editor, projectId, storageKey, initialLoaded, activeTab, replaceHighlights]);
 
   // Reset when projectId changes
   useEffect(() => {
@@ -326,14 +322,14 @@ export default function FocusPage() {
     replaceHighlights([]);
   }, [projectId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Persist highlights to Supabase when they change
+  // Persist highlights when they change
   useEffect(() => {
-    if (!isLoggedIn || !projectId || !initialLoaded) return;
+    if (!projectId || !initialLoaded) return;
     if (highlightSaveTimerRef.current) clearTimeout(highlightSaveTimerRef.current);
     highlightSaveTimerRef.current = setTimeout(() => {
       saveProjectHighlights(projectId, highlights).catch(() => {});
     }, 1500);
-  }, [highlights, projectId, isLoggedIn, initialLoaded]);
+  }, [highlights, projectId, initialLoaded]);
 
   // Handle new highlights from chat
   const handleHighlights = useCallback((newHighlights) => {
@@ -355,24 +351,20 @@ export default function FocusPage() {
       }
     }
 
-    posthog.capture('highlight_accepted', { type: highlight.type });
     dismissHighlight(highlight.id);
   }, [editor, dismissHighlight]);
 
   // Stable callback for HighlightPopover onDismiss
   const handleDismissHighlight = useCallback((id) => {
     if (id) {
-      const h = highlights.find(hl => hl.id === id);
-      posthog.capture('highlight_dismissed', { type: h?.type });
       dismissHighlight(id);
     } else {
       clearHighlight();
     }
-  }, [highlights, dismissHighlight, clearHighlight]);
+  }, [dismissHighlight, clearHighlight]);
 
   // Reply from highlight: focus chat with context
   const handleReply = useCallback((highlight) => {
-    posthog.capture('highlight_replied', { type: highlight.type });
     const prefill = `Re: "${highlight.matchText.slice(0, 50)}${highlight.matchText.length > 50 ? '...' : ''}" — `;
     window.__hermesChatFocus?.(prefill);
     clearHighlight();
@@ -391,7 +383,7 @@ export default function FocusPage() {
     }
     if (supabaseSaveTimerRef.current) {
       clearTimeout(supabaseSaveTimerRef.current);
-      if (isLoggedIn && projectId) {
+      if (projectId) {
         saveProjectPages(projectId, pagesRef.current).catch(() => {});
       }
     }
@@ -412,44 +404,7 @@ export default function FocusPage() {
 
     setWordCount(getWordCount(editor.getText()));
     clearHighlight();
-
-    const tabsUsed = Object.values(pagesRef.current).filter(v => v?.trim()).length;
-    posthog.capture('tab_switched', {
-      from_tab: activeTab,
-      to_tab: newTab,
-      tabs_with_content: tabsUsed,
-    });
-  }, [editor, activeTab, storageKey, isLoggedIn, projectId, clearHighlight]);
-
-  const handlePublishChange = useCallback((updates) => {
-    setPublishState((prev) => ({ ...prev, ...updates }));
-  }, []);
-
-  // Poll for upgrade confirmation when returning from Stripe
-  useEffect(() => {
-    if (searchParams.get('upgraded') !== 'true' || !session?.access_token) return;
-
-    let attempts = 0;
-    const maxAttempts = 15;
-    const interval = setInterval(async () => {
-      attempts++;
-      try {
-        const usage = await fetchCurrentUsage(session.access_token);
-        if (usage.plan === 'pro') {
-          clearInterval(interval);
-          setSearchParams((prev) => { prev.delete('upgraded'); return prev; }, { replace: true });
-        }
-      } catch {
-        // Ignore errors during polling
-      }
-      if (attempts >= maxAttempts) {
-        clearInterval(interval);
-        setSearchParams((prev) => { prev.delete('upgraded'); return prev; }, { replace: true });
-      }
-    }, 2000);
-
-    return () => clearInterval(interval);
-  }, [searchParams, session?.access_token, setSearchParams]);
+  }, [editor, activeTab, storageKey, projectId, clearHighlight]);
 
   // Inline title editing
   const startEditingTitle = useCallback(() => {
@@ -463,18 +418,14 @@ export default function FocusPage() {
     if (!trimmed || trimmed === projectTitle) return;
 
     setProjectTitle(trimmed);
-    try {
-      await updateWritingProject(projectId, { title: trimmed });
-      if (publishState.published) {
-        const slug = generateSlug(trimmed);
-        await updatePublishSettings(projectId, { slug });
-        handlePublishChange({ slug });
+    if (projectId) {
+      try {
+        await updateWritingProject(projectId, { title: trimmed });
+      } catch {
+        setProjectTitle(projectTitle);
       }
-    } catch {
-      // Revert on failure
-      setProjectTitle(projectTitle);
     }
-  }, [projectId, projectTitle, publishState.published, handlePublishChange]);
+  }, [projectId, projectTitle]);
 
   const handleTitleKeyDown = useCallback((e) => {
     if (e.key === 'Enter') { e.preventDefault(); commitTitle(titleEditValue); }
@@ -497,14 +448,12 @@ export default function FocusPage() {
     if (trimmed === projectSubtitle) return;
 
     setProjectSubtitle(trimmed);
-    try {
-      await updateWritingProject(projectId, { subtitle: trimmed });
-      posthog.capture('subtitle_updated', {
-        action: projectSubtitle ? 'edited' : 'added',
-        is_empty: !trimmed,
-      });
-    } catch {
-      setProjectSubtitle(projectSubtitle);
+    if (projectId) {
+      try {
+        await updateWritingProject(projectId, { subtitle: trimmed });
+      } catch {
+        setProjectSubtitle(projectSubtitle);
+      }
     }
   }, [projectId, projectSubtitle]);
 
@@ -587,24 +536,45 @@ export default function FocusPage() {
   );
 
   return (
-    <div className={styles.page}>
-      {/* Floating toggle — only visible when bar is hidden */}
-      {!settingsVisible && (
-        <button
-          className={styles.toggleFloat}
-          onClick={() => setSettingsVisible(true)}
-          aria-label="Show settings"
-        >
-          {eyeIcon}
-        </button>
-      )}
+    <div
+      className={`${styles.page} ${styles.pageWithSidebar} ${sidebarOpen ? styles.sidebarExpanded : ''}`}
+    >
+      <Sidebar
+        open={sidebarOpen}
+        onToggle={() => setSidebarOpen((v) => !v)}
+        projectId={projectId}
+      />
 
-      {/* Settings bar */}
+      <div className={styles.mainArea}>
+        {/* Info button — always visible, top right */}
+        <button
+          className={styles.infoBtn}
+          onClick={() => setInfoModalOpen(true)}
+          aria-label="How to use Hermes"
+        >
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <circle cx="8" cy="8" r="6" />
+            <path d="M8 7v4M8 5h.01" strokeLinecap="round" strokeLinejoin="round" />
+          </svg>
+        </button>
+
+        {/* Floating toggle — only visible when bar is hidden */}
+        {!settingsVisible && (
+          <button
+            className={styles.toggleFloat}
+            onClick={() => setSettingsVisible(true)}
+            aria-label="Show settings"
+          >
+            {eyeIcon}
+          </button>
+        )}
+
+        {/* Settings bar */}
       <div className={styles.hoverZone}>
         <div
           className={`${styles.settingsBar} ${settingsVisible ? styles.settingsBarVisible : ''}`}
         >
-          {isLoggedIn && projectId ? (
+          {projectId ? (
             <ProjectSwitcher
               projectId={projectId}
               projectTitle={projectTitle}
@@ -631,21 +601,6 @@ export default function FocusPage() {
               <span className={styles.focusLabel}>{focusLabel}</span>
               <span className={styles.focusIcon}>{focusIcon}</span>
             </button>
-            {isLoggedIn && projectId && (
-              <ShareButton
-                projectId={projectId}
-                projectTitle={projectTitle}
-                getPages={getPages}
-                published={publishState.published}
-                shortId={publishState.shortId}
-                slug={publishState.slug}
-                authorName={publishState.authorName}
-                publishedTabs={publishState.publishedTabs}
-                onPublishChange={handlePublishChange}
-                isOpen={shareOpen}
-                onOpenChange={setShareOpen}
-              />
-            )}
             {/* Shortcuts reference — desktop only */}
             <div className={styles.shortcutsWrap} ref={shortcutsRef}>
               <button
@@ -716,22 +671,6 @@ export default function FocusPage() {
                     {focusIcon}
                     {focusLabel}
                   </button>
-                  {isLoggedIn && projectId && (
-                    <button
-                      className={styles.actionsMenuItem}
-                      onClick={() => {
-                        setShareOpen(true);
-                        setActionsOpen(false);
-                      }}
-                    >
-                      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M4 12V14H12V12" />
-                        <path d="M8 10V2" />
-                        <path d="M5 5L8 2L11 5" />
-                      </svg>
-                      Share post
-                    </button>
-                  )}
                   <button
                     className={styles.actionsMenuItem}
                     onClick={handleCopyPost}
@@ -745,10 +684,6 @@ export default function FocusPage() {
                 </div>
               )}
             </div>
-            <UserMenu
-              onDropdownOpen={() => setDropdownOpen(true)}
-              onDropdownClose={() => setDropdownOpen(false)}
-            />
             {/* Inline toggle — inside the bar */}
             <button
               className={styles.toggleInline}
@@ -765,7 +700,7 @@ export default function FocusPage() {
       <div className={styles.scrollArea}>
         {/* Editable project title */}
         <div className={styles.pageTitle}>
-          {isLoggedIn && projectId && editingTitle ? (
+          {editingTitle ? (
             <input
               className={styles.pageTitleInput}
               value={titleEditValue}
@@ -774,12 +709,10 @@ export default function FocusPage() {
               onBlur={handleTitleBlur}
               autoFocus
             />
-          ) : isLoggedIn && projectId ? (
+          ) : (
             <button className={styles.pageTitleText} onClick={startEditingTitle}>
               {projectTitle || 'Untitled'}
             </button>
-          ) : (
-            <span className={styles.pageTitleText}>{projectTitle || 'Untitled'}</span>
           )}
         </div>
         {/* Page tabs — scroll with content */}
@@ -788,7 +721,7 @@ export default function FocusPage() {
         </div>
         {/* Optional subtitle */}
         <div className={styles.subtitle}>
-          {isLoggedIn && projectId && editingSubtitle ? (
+          {editingSubtitle ? (
             <input
               className={styles.subtitleInput}
               value={subtitleEditValue}
@@ -799,18 +732,14 @@ export default function FocusPage() {
               autoFocus
             />
           ) : projectSubtitle ? (
-            isLoggedIn && projectId ? (
-              <button className={styles.subtitleText} onClick={startEditingSubtitle}>
-                {projectSubtitle}
-              </button>
-            ) : (
-              <span className={styles.subtitleText}>{projectSubtitle}</span>
-            )
-          ) : isLoggedIn && projectId ? (
+            <button className={styles.subtitleText} onClick={startEditingSubtitle}>
+              {projectSubtitle}
+            </button>
+          ) : (
             <button className={styles.subtitleAdd} onClick={startEditingSubtitle}>
               Add subtitle...
             </button>
-          ) : null}
+          )}
         </div>
         <div className={styles.content}>
           <div className={styles.editorWrap}>
@@ -831,8 +760,7 @@ export default function FocusPage() {
       {/* Link tooltip */}
       <LinkTooltip tooltip={linkTooltip} isMac={isMac} />
 
-      {/* Floating chat window */}
-      <Sentry.ErrorBoundary fallback={<div style={{ position: 'fixed', bottom: 24, left: 24, color: 'var(--text-muted)', fontSize: 13 }}>Chat unavailable</div>}>
+        {/* Floating chat window */}
         <FocusChatWindow
           projectId={projectId}
           getPages={getPages}
@@ -841,9 +769,10 @@ export default function FocusPage() {
           session={session}
           isOffline={isOffline}
         />
-      </Sentry.ErrorBoundary>
 
-      <SignupToast wordCount={wordCount} isLoggedIn={isLoggedIn} />
+        {/* Info modal */}
+        <InfoModal open={infoModalOpen} onClose={() => setInfoModalOpen(false)} />
+      </div>
     </div>
   );
 }

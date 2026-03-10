@@ -2,6 +2,7 @@ export { initSupabase, getSupabase, _resetSupabase, type SupportedStorage } from
 export { initPlatform, getPlatform } from './config';
 export { setDataSourceAdapter, getDataSource, type DataSourceAdapter } from './dataSource';
 export { createWebSessionStorageAdapter, type StorageAdapter } from './storage';
+export { createLocalStorageAdapter } from './localStorageAdapter';
 
 export {
   fetchWritingProjects,
